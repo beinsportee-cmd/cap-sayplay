@@ -4,11 +4,27 @@ use crate::{
         CropBounds, ScreenCaptureConfig, ScreenCaptureFormat, cadence::FrameCadenceGate,
     },
 };
+use ::windows::Win32::Foundation::RECT;
 use ::windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_VPIV,
+    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT,
+    D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView,
 };
-use ::windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use ::windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_RATIONAL,
+    DXGI_SAMPLE_DESC,
+};
+use ::windows::core::Interface as _;
 use anyhow::anyhow;
 use cap_media_info::{AudioInfo, VideoInfo};
 use cap_timestamp::{PerformanceCounterTimestamp, Timestamp};
@@ -102,13 +118,19 @@ pub enum ScreenFrame {
 
 pub struct ScaledScreenFrame {
     texture: ID3D11Texture2D,
-    pixel_data: Vec<u8>,
+    pixels: ScaledPixels,
     width: u32,
     height: u32,
     pixel_format: scap_direct3d::PixelFormat,
 }
 
 unsafe impl Send for ScaledScreenFrame {}
+
+enum ScaledPixels {
+    Cpu(Vec<u8>),
+    /// Scaled on the GPU; read back only when an encoder asks for pixels.
+    Gpu(Arc<GpuReadback>),
+}
 
 impl ScreenFrame {
     pub fn texture(&self) -> &ID3D11Texture2D {
@@ -145,29 +167,357 @@ impl ScreenFrame {
                 };
                 let mut ff_frame =
                     ffmpeg::frame::Video::new(ffmpeg_pixel, scaled.width, scaled.height);
-                let dest_stride = ff_frame.stride(0);
-                let dest_bytes = ff_frame.data_mut(0);
                 let row_length = (scaled.width * 4) as usize;
-
-                for row in 0..scaled.height as usize {
-                    let src_start = row * row_length;
-                    let dst_start = row * dest_stride;
-                    let copy_len = row_length.min(
-                        scaled
-                            .pixel_data
-                            .len()
-                            .saturating_sub(src_start)
-                            .min(dest_bytes.len().saturating_sub(dst_start)),
-                    );
-                    if copy_len > 0 {
-                        dest_bytes[dst_start..dst_start + copy_len]
-                            .copy_from_slice(&scaled.pixel_data[src_start..src_start + copy_len]);
-                    }
+                match &scaled.pixels {
+                    ScaledPixels::Cpu(pixel_data) => copy_rows(
+                        pixel_data,
+                        row_length,
+                        &mut ff_frame,
+                        row_length,
+                        scaled.height,
+                    ),
+                    ScaledPixels::Gpu(readback) => readback.read(
+                        &scaled.texture,
+                        scaled.width,
+                        scaled.height,
+                        scaled.pixel_format,
+                        &mut ff_frame,
+                    )?,
                 }
 
                 Ok(ff_frame)
             }
         }
+    }
+}
+
+fn copy_rows(
+    src: &[u8],
+    src_stride: usize,
+    dest: &mut ffmpeg::frame::Video,
+    row_length: usize,
+    height: u32,
+) {
+    let dest_stride = dest.stride(0);
+    let dest_bytes = dest.data_mut(0);
+    for row in 0..height as usize {
+        let src_start = row * src_stride;
+        let dst_start = row * dest_stride;
+        let copy_len = row_length.min(
+            src.len()
+                .saturating_sub(src_start)
+                .min(dest_bytes.len().saturating_sub(dst_start)),
+        );
+        if copy_len > 0 {
+            dest_bytes[dst_start..dst_start + copy_len]
+                .copy_from_slice(&src[src_start..src_start + copy_len]);
+        }
+    }
+}
+
+fn dxgi_format(pixel_format: scap_direct3d::PixelFormat) -> DXGI_FORMAT {
+    match pixel_format {
+        scap_direct3d::PixelFormat::R8G8B8A8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
+        scap_direct3d::PixelFormat::B8G8R8A8Unorm => DXGI_FORMAT_B8G8R8A8_UNORM,
+    }
+}
+
+/// Where `source` lands inside `target` when scaled to fit without
+/// distortion, centred, as `(x, y, width, height)`.
+fn letterbox_rect(source: (u32, u32), target: (u32, u32)) -> (u32, u32, u32, u32) {
+    let (source_width, source_height) = (source.0.max(1) as u64, source.1.max(1) as u64);
+    let (target_width, target_height) = (target.0 as u64, target.1 as u64);
+    let (width, height) = if source_width * target_height >= source_height * target_width {
+        let height = (source_height * target_width + source_width / 2) / source_width;
+        (target_width, height.clamp(1, target_height.max(1)))
+    } else {
+        let width = (source_width * target_height + source_height / 2) / source_height;
+        (width.clamp(1, target_width.max(1)), target_height)
+    };
+    (
+        ((target_width - width) / 2) as u32,
+        ((target_height - height) / 2) as u32,
+        width as u32,
+        height as u32,
+    )
+}
+
+struct GpuReadback {
+    d3d_context: ID3D11DeviceContext,
+    d3d_device: ID3D11Device,
+    staging: Mutex<Option<ID3D11Texture2D>>,
+}
+
+unsafe impl Send for GpuReadback {}
+unsafe impl Sync for GpuReadback {}
+
+impl GpuReadback {
+    fn read(
+        &self,
+        texture: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        pixel_format: scap_direct3d::PixelFormat,
+        dest: &mut ffmpeg::frame::Video,
+    ) -> Result<(), ::windows::core::Error> {
+        let mut staging = self
+            .staging
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let staging = match staging.as_ref() {
+            Some(texture) => texture.clone(),
+            None => {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: dxgi_format(pixel_format),
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut created = None;
+                unsafe {
+                    self.d3d_device
+                        .CreateTexture2D(&desc, None, Some(&mut created))?
+                };
+                let created = created.ok_or_else(::windows::core::Error::from_win32)?;
+                *staging = Some(created.clone());
+                created
+            }
+        };
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.d3d_context.CopyResource(&staging, texture);
+            self.d3d_context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        }
+        let pitch = mapped.RowPitch as usize;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * height as usize)
+        };
+        copy_rows(bytes, pitch, dest, (width * 4) as usize, height);
+        unsafe { self.d3d_context.Unmap(&staging, 0) };
+        Ok(())
+    }
+}
+
+/// Scales frames to the recording size with the GPU's video processor,
+/// letterboxed so a resized window keeps its proportions.
+struct GpuFrameScaler {
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+    pixel_format: scap_direct3d::PixelFormat,
+    d3d_device: ID3D11Device,
+    d3d_context: ID3D11DeviceContext,
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    input_texture: ID3D11Texture2D,
+    input_view: ID3D11VideoProcessorInputView,
+    readback: Arc<GpuReadback>,
+}
+
+unsafe impl Send for GpuFrameScaler {}
+
+impl GpuFrameScaler {
+    fn new(
+        d3d_device: &ID3D11Device,
+        d3d_context: &ID3D11DeviceContext,
+        pixel_format: scap_direct3d::PixelFormat,
+        source: (u32, u32),
+        target: (u32, u32),
+    ) -> Result<Self, ::windows::core::Error> {
+        let format = dxgi_format(pixel_format);
+        let video_device: ID3D11VideoDevice = d3d_device.cast()?;
+        let video_context: ID3D11VideoContext = d3d_context.cast()?;
+
+        let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 30,
+                Denominator: 1,
+            },
+            InputWidth: source.0,
+            InputHeight: source.1,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 30,
+                Denominator: 1,
+            },
+            OutputWidth: target.0,
+            OutputHeight: target.1,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content)? };
+        let support = unsafe { enumerator.CheckVideoProcessorFormat(format)? };
+        let needed = (D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0
+            | D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0) as u32;
+        if support & needed != needed {
+            return Err(::windows::core::Error::new(
+                ::windows::Win32::Foundation::E_NOTIMPL,
+                "video processor cannot scale this pixel format",
+            ));
+        }
+        let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0)? };
+
+        let (x, y, width, height) = letterbox_rect(source, target);
+        let dest_rect = RECT {
+            left: x as i32,
+            top: y as i32,
+            right: (x + width) as i32,
+            bottom: (y + height) as i32,
+        };
+        let black = D3D11_VIDEO_COLOR {
+            Anonymous: D3D11_VIDEO_COLOR_0 {
+                RGBA: D3D11_VIDEO_COLOR_RGBA {
+                    R: 0.0,
+                    G: 0.0,
+                    B: 0.0,
+                    A: 1.0,
+                },
+            },
+        };
+        let full_range_rgb = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+        unsafe {
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &full_range_rgb);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &full_range_rgb);
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            video_context.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            video_context.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dest_rect));
+        }
+
+        let input_desc = D3D11_TEXTURE2D_DESC {
+            Width: source.0,
+            Height: source.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut input_texture = None;
+        unsafe { d3d_device.CreateTexture2D(&input_desc, None, Some(&mut input_texture))? };
+        let input_texture = input_texture.ok_or_else(::windows::core::Error::from_win32)?;
+        let input_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let mut input_view = None;
+        unsafe {
+            video_device.CreateVideoProcessorInputView(
+                &input_texture,
+                &enumerator,
+                &input_view_desc,
+                Some(&mut input_view),
+            )?
+        };
+        let input_view = input_view.ok_or_else(::windows::core::Error::from_win32)?;
+
+        Ok(Self {
+            source_width: source.0,
+            source_height: source.1,
+            target_width: target.0,
+            target_height: target.1,
+            pixel_format,
+            d3d_device: d3d_device.clone(),
+            d3d_context: d3d_context.clone(),
+            video_device,
+            video_context,
+            enumerator,
+            processor,
+            input_texture,
+            input_view,
+            readback: Arc::new(GpuReadback {
+                d3d_context: d3d_context.clone(),
+                d3d_device: d3d_device.clone(),
+                staging: Mutex::new(None),
+            }),
+        })
+    }
+
+    fn fits(&self, device: &ID3D11Device, width: u32, height: u32) -> bool {
+        self.source_width == width && self.source_height == height && self.d3d_device == *device
+    }
+
+    /// A new texture per frame: queued frames must not see later ones.
+    fn scale(&self, source: &ID3D11Texture2D) -> Result<ID3D11Texture2D, ::windows::core::Error> {
+        let output_desc = D3D11_TEXTURE2D_DESC {
+            Width: self.target_width,
+            Height: self.target_height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: dxgi_format(self.pixel_format),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut output = None;
+        unsafe {
+            self.d3d_device
+                .CreateTexture2D(&output_desc, None, Some(&mut output))?
+        };
+        let output = output.ok_or_else(::windows::core::Error::from_win32)?;
+        let output_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut output_view = None;
+        unsafe {
+            self.video_device.CreateVideoProcessorOutputView(
+                &output,
+                &self.enumerator,
+                &output_view_desc,
+                Some(&mut output_view),
+            )?
+        };
+        let output_view = output_view.ok_or_else(::windows::core::Error::from_win32)?;
+
+        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(self.input_view.clone())),
+            ..Default::default()
+        }];
+        let result = unsafe {
+            self.d3d_context.CopyResource(&self.input_texture, source);
+            self.video_context
+                .VideoProcessorBlt(&self.processor, &output_view, 0, &streams)
+        };
+        unsafe { std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface) };
+        result.map(|()| output)
     }
 }
 
@@ -185,6 +535,8 @@ struct WindowsFrameScaler {
     pixel_format: scap_direct3d::PixelFormat,
     d3d_device: ID3D11Device,
     state: Option<FrameScalerState>,
+    gpu: Option<GpuFrameScaler>,
+    gpu_unavailable: bool,
 }
 
 impl WindowsFrameScaler {
@@ -200,10 +552,59 @@ impl WindowsFrameScaler {
             pixel_format,
             d3d_device,
             state: None,
+            gpu: None,
+            gpu_unavailable: false,
         }
     }
 
+    fn reset(&mut self) {
+        self.state = None;
+        self.gpu = None;
+    }
+
+    fn scale_on_gpu(
+        &mut self,
+        frame: &scap_direct3d::Frame,
+    ) -> Result<ScreenFrame, ::windows::core::Error> {
+        let (width, height) = (frame.width(), frame.height());
+        if !self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.fits(frame.d3d_device(), width, height))
+        {
+            self.gpu = None;
+            self.gpu = Some(GpuFrameScaler::new(
+                frame.d3d_device(),
+                frame.d3d_context(),
+                self.pixel_format,
+                (width, height),
+                (self.target_width, self.target_height),
+            )?);
+        }
+        let Some(gpu) = self.gpu.as_ref() else {
+            return Err(::windows::core::Error::from_win32());
+        };
+        Ok(ScreenFrame::Scaled(ScaledScreenFrame {
+            texture: gpu.scale(frame.texture())?,
+            pixels: ScaledPixels::Gpu(gpu.readback.clone()),
+            width: self.target_width,
+            height: self.target_height,
+            pixel_format: self.pixel_format,
+        }))
+    }
+
     fn scale_frame(&mut self, frame: &scap_direct3d::Frame) -> Option<ScreenFrame> {
+        if !self.gpu_unavailable {
+            match self.scale_on_gpu(frame) {
+                Ok(scaled) => return Some(scaled),
+                Err(error) => {
+                    warn!(%error, "GPU frame scaling failed, scaling on the CPU");
+                    self.gpu_unavailable = true;
+                    self.gpu = None;
+                }
+            }
+        }
+
         let src_width = frame.width();
         let src_height = frame.height();
 
@@ -334,7 +735,7 @@ impl WindowsFrameScaler {
 
         Some(ScreenFrame::Scaled(ScaledScreenFrame {
             texture,
-            pixel_data,
+            pixels: ScaledPixels::Cpu(pixel_data),
             width: self.target_width,
             height: self.target_height,
             pixel_format: self.pixel_format,
@@ -882,7 +1283,7 @@ fn frame_callback(
                         "Display dimensions restored, resuming direct capture"
                     );
                     if let Ok(mut guard) = frame_scaler.lock() {
-                        guard.state = None;
+                        guard.reset();
                     }
                 }
                 ScreenFrame::Captured(frame)
@@ -1940,6 +2341,130 @@ mod first_screen_frame_tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("closed before its first frame"));
+    }
+}
+
+#[cfg(test)]
+mod gpu_frame_scaler_tests {
+    use super::*;
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+
+    #[test]
+    fn letterbox_keeps_proportions_and_centres() {
+        assert_eq!(letterbox_rect((300, 200), (200, 200)), (0, 33, 200, 133));
+        assert_eq!(
+            letterbox_rect((1080, 1920), (1920, 1080)),
+            (656, 0, 608, 1080)
+        );
+        assert_eq!(
+            letterbox_rect((1920, 1080), (1920, 1080)),
+            (0, 0, 1920, 1080)
+        );
+        assert_eq!(letterbox_rect((0, 0), (640, 480)), (80, 0, 480, 480));
+        let (x, y, width, height) = letterbox_rect((3840, 10), (1280, 720));
+        assert!(width == 1280 && height >= 1 && x == 0 && y + height <= 720);
+    }
+
+    fn texture(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        pixel: impl Fn(u32) -> [u8; 4],
+    ) -> ID3D11Texture2D {
+        let pixels: Vec<u8> = (0..height)
+            .flat_map(|_| (0..width).flat_map(&pixel))
+            .collect();
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: width * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }.unwrap();
+        texture.unwrap()
+    }
+
+    fn pixel(frame: &ffmpeg::frame::Video, x: usize, y: usize) -> [u8; 4] {
+        let start = y * frame.stride(0) + x * 4;
+        frame.data(0)[start..start + 4].try_into().unwrap()
+    }
+
+    fn near(actual: [u8; 4], expected: [u8; 4]) -> bool {
+        actual[..3]
+            .iter()
+            .zip(&expected[..3])
+            .all(|(a, e)| a.abs_diff(*e) <= 16)
+    }
+
+    #[test]
+    fn a_resized_window_is_letterboxed_on_the_gpu_into_independent_frames() {
+        let Ok(device) = crate::capture_pipeline::create_d3d_device() else {
+            eprintln!("no Direct3D device; skipping");
+            return;
+        };
+        let context = unsafe { device.GetImmediateContext() }.unwrap();
+        let scaler = match GpuFrameScaler::new(
+            &device,
+            &context,
+            scap_direct3d::PixelFormat::R8G8B8A8Unorm,
+            (300, 200),
+            (200, 200),
+        ) {
+            Ok(scaler) => scaler,
+            Err(error) => {
+                eprintln!("no GPU video processor ({error}); skipping");
+                return;
+            }
+        };
+        assert!(scaler.fits(&device, 300, 200));
+        assert!(!scaler.fits(&device, 302, 200));
+
+        let halves = texture(&device, 300, 200, |x| if x < 150 { RED } else { BLUE });
+        let first = scaler.scale(&halves).unwrap();
+        let green = texture(&device, 300, 200, |_| GREEN);
+        let second = scaler.scale(&green).unwrap();
+
+        let read = |texture: &ID3D11Texture2D| {
+            let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::RGBA, 200, 200);
+            scaler
+                .readback
+                .read(
+                    texture,
+                    200,
+                    200,
+                    scap_direct3d::PixelFormat::R8G8B8A8Unorm,
+                    &mut frame,
+                )
+                .unwrap();
+            frame
+        };
+        let first = read(&first);
+        for (x, y) in [(100, 5), (100, 28), (100, 172), (100, 195)] {
+            assert!(near(pixel(&first, x, y), [0, 0, 0, 255]), "bar at {x},{y}");
+        }
+        assert!(near(pixel(&first, 40, 100), RED));
+        assert!(near(pixel(&first, 160, 100), BLUE));
+        let second = read(&second);
+        assert!(near(pixel(&second, 40, 100), GREEN));
+        assert!(near(pixel(&second, 100, 5), [0, 0, 0, 255]));
     }
 }
 

@@ -9,7 +9,6 @@ SetCompressorDictSize 128
 !macro NSIS_HOOK_PREINSTALL
   !insertmacro CheckIfAppIsRunning "cap-gpui.exe" "${PRODUCTNAME}"
   !insertmacro CheckIfAppIsRunning "SayPlay Recorder.exe" "${PRODUCTNAME}"
-  !insertmacro CheckIfAppIsRunning "Cap.exe" "Cap"
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL

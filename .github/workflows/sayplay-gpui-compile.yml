@@ -112,13 +112,14 @@ jobs:
           CARGO_TERM_COLOR=never cargo +1.95.0 test --release --target x86_64-pc-windows-msvc -p cap-camera-effects --lib picture
           CARGO_TERM_COLOR=never cargo +1.95.0 test --release --target x86_64-pc-windows-msvc -p cap-rendering --lib camera_picture
 
-      - name: Unit tests (per-clip microphone and system audio levels)
+      - name: Unit tests (per-clip audio levels, GPU frame scaling)
         shell: bash
         run: |
           unset VCINSTALLDIR
           export PATH="$GITHUB_WORKSPACE/target/ffmpeg/bin:$PATH"
           CARGO_TERM_COLOR=never cargo +1.95.0 test --release --target x86_64-pc-windows-msvc -p cap-project --lib timeline_segment
           CARGO_TERM_COLOR=never cargo +1.95.0 test --release --target x86_64-pc-windows-msvc -p cap-editor --lib -- clip_source_levels clip_volume
+          CARGO_TERM_COLOR=never cargo +1.95.0 test --release --target x86_64-pc-windows-msvc -p cap-recording --lib gpu_frame_scaler_tests
 
       - name: Unit tests (editor camera picture, shared projects, labels)
         shell: bash
@@ -129,4 +130,4 @@ jobs:
           CARGO_TERM_COLOR=never cargo +1.95.0 test --release --target x86_64-pc-windows-msvc -p cap-desktop-gpui --bin cap-gpui -- \
             camera_picture camera_background_picture project_file:: editor_shell_surface \
             the_catalogues_match_the_source indexed_sidebar_menu apply_camera_preview \
-            a_sayplay_file_adds clip_source_levels
+            a_sayplay_file_adds clip_source_levels installer::tests updates::tests

@@ -12,8 +12,17 @@ use serde::Deserialize;
 
 use crate::store::UpdateChannel;
 
+#[cfg(not(sayplay_build))]
 const UPDATE_ENDPOINT: &str = "https://cdn.crabnebula.app/update/cap/cap";
+#[cfg(not(sayplay_build))]
 const UPDATER_PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUyOTAzOTdFNzJFQkRFOTMKUldTVDN1dHlmam1RNHFXb1VYTXlrQk1iMFFkcjN0YitqZlA5WnZNY0ZtQ1dvM1dxK211M3VIYUQK";
+/// The release workflow publishes `latest-<platform>.json` with every release
+/// and signs the installers with the matching private key.
+#[cfg(sayplay_build)]
+const UPDATE_ENDPOINT: &str =
+    "https://github.com/beinsportee-cmd/cap-sayplay/releases/latest/download";
+#[cfg(sayplay_build)]
+const UPDATER_PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg3ODk2MTAzQUFFRjU2QkQKUldTOVZ1K3FBMkdKaDVTaUt4M09FTGJBTFBEUWtxR3N5N1VocnZtVE12OUFzYXlQdlBlTmVGY3AK";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -124,12 +133,31 @@ fn parse_release(body: &[u8]) -> Result<Release, String> {
     })
 }
 
-fn endpoint(platform: &str, channel: UpdateChannel, current: &Version) -> String {
+/// SayPlay publishes a single stable channel on GitHub, which always serves
+/// the newest release; `qualifies` decides whether it is newer.
+#[cfg(sayplay_build)]
+fn endpoint(platform: &str, channel: UpdateChannel, _current: &Version) -> Option<String> {
+    (channel == UpdateChannel::Stable).then(|| format!("{UPDATE_ENDPOINT}/latest-{platform}.json"))
+}
+
+#[cfg(not(sayplay_build))]
+fn endpoint(platform: &str, channel: UpdateChannel, current: &Version) -> Option<String> {
+    Some(cap_endpoint(platform, channel, current))
+}
+
+#[cfg(not(sayplay_build))]
+fn cap_endpoint(platform: &str, channel: UpdateChannel, current: &Version) -> String {
     let url = format!("{UPDATE_ENDPOINT}/{platform}/{current}");
     match channel {
         UpdateChannel::Stable => url,
         UpdateChannel::Nightly => format!("{url}?channel=nightly"),
     }
+}
+
+/// GitHub answers 404 until a release carries this platform's metadata.
+fn no_release(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::NO_CONTENT
+        || (cfg!(sayplay_build) && status == reqwest::StatusCode::NOT_FOUND)
 }
 
 fn client() -> Result<reqwest::Client, String> {
@@ -145,14 +173,17 @@ pub(crate) async fn fetch_release(
     current: &Version,
 ) -> Result<Option<Release>, String> {
     let platform = update_platform()?;
+    let Some(url) = endpoint(&platform, channel, current) else {
+        return Ok(None);
+    };
     let response = client()?
-        .get(endpoint(&platform, channel, current))
+        .get(url)
         .timeout(METADATA_TIMEOUT)
         .send()
         .await
         .map_err(|error| error.to_string())?;
 
-    if response.status() == reqwest::StatusCode::NO_CONTENT {
+    if no_release(response.status()) {
         return Ok(None);
     }
 
@@ -665,12 +696,61 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(sayplay_build))]
     fn the_shipped_update_key_decodes() {
         let key = trusted_key(UPDATER_PUBLIC_KEY).unwrap();
         assert_eq!(
             key.untrusted_comment(),
             Some("untrusted comment: minisign public key: E290397E72EBDE93")
         );
+    }
+
+    #[test]
+    #[cfg(sayplay_build)]
+    fn the_sayplay_update_key_decodes() {
+        let key = trusted_key(UPDATER_PUBLIC_KEY).unwrap();
+        assert_eq!(
+            key.untrusted_comment(),
+            Some("untrusted comment: minisign public key: 87896103AAEF56BD")
+        );
+    }
+
+    /// Made with `tauri signer sign`, as the release workflow signs installers.
+    #[test]
+    #[cfg(sayplay_build)]
+    fn the_sayplay_key_accepts_what_the_release_workflow_signs() {
+        const SIGNED: &[u8] = b"SayPlay update signature check\n";
+        const SIGNATURE: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOVZ1K3FBMkdKaDJHMjVmcWpiR0dXdTZ3UWkxK1NrQ1RsMzBTMnVkM01UdGRYOSsrekE4VTNLSjBxY2JEd3h3cmRwSWRuOWNPeFdEck80SDdxbzluRjh3WlRXVE1TWkFVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MDIwMTc1CWZpbGU6dXBkYXRlLXNpZ25hdHVyZS1maXh0dXJlLnR4dApMTVJ4OFltdFZidGZybDg3dWFDRTFTaEsrVExWTHR0YVNBb2NCVDdNMXhSZU8rTmxhY1hDY3pha3NNejJMMzNDcG9vTXlvSlF5alAzL2dKaG1abVBEZz09Cg==";
+        let directory = scratch("sayplay-signature");
+        let file = directory.join("signed.txt");
+        std::fs::write(&file, SIGNED).unwrap();
+        let key = trusted_key(UPDATER_PUBLIC_KEY).unwrap();
+        let signature = decode_signature(SIGNATURE).unwrap();
+        verify_file(&file, &key, &signature).unwrap();
+
+        std::fs::write(&file, b"SayPlay update signature check!\n").unwrap();
+        assert!(verify_file(&file, &key, &signature).is_err());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    #[cfg(sayplay_build)]
+    fn sayplay_checks_github_for_its_single_stable_channel() {
+        let current = Version::new(0, 6, 2);
+        assert_eq!(
+            endpoint("windows-x86_64", UpdateChannel::Stable, &current).as_deref(),
+            Some(
+                "https://github.com/beinsportee-cmd/cap-sayplay/releases/latest/download/latest-windows-x86_64.json"
+            )
+        );
+        assert_eq!(
+            endpoint("windows-x86_64", UpdateChannel::Nightly, &current),
+            None
+        );
+        assert!(no_release(reqwest::StatusCode::NOT_FOUND));
+        assert!(no_release(reqwest::StatusCode::NO_CONTENT));
+        assert!(!no_release(reqwest::StatusCode::OK));
+        assert!(!no_release(reqwest::StatusCode::INTERNAL_SERVER_ERROR));
     }
 
     #[test]
@@ -700,14 +780,15 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(sayplay_build))]
     fn endpoints_name_the_platform_version_and_channel() {
         let current = Version::parse("0.6.2-nightly.4").unwrap();
         assert_eq!(
-            endpoint("darwin-aarch64", UpdateChannel::Stable, &current),
+            cap_endpoint("darwin-aarch64", UpdateChannel::Stable, &current),
             "https://cdn.crabnebula.app/update/cap/cap/darwin-aarch64/0.6.2-nightly.4"
         );
         assert_eq!(
-            endpoint("windows-x86_64", UpdateChannel::Nightly, &current),
+            cap_endpoint("windows-x86_64", UpdateChannel::Nightly, &current),
             "https://cdn.crabnebula.app/update/cap/cap/windows-x86_64/0.6.2-nightly.4?channel=nightly"
         );
     }

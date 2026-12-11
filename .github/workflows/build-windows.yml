@@ -25,6 +25,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Installed copies update only to a higher version, so every build gets
+      # its own: <major>.<minor>.<100 + run number>.
+      - name: Stamp app version
+        shell: bash
+        run: |
+          base="$(grep -m1 '^version = ' apps/desktop-gpui/Cargo.toml | sed 's/version = "\([0-9]*\.[0-9]*\)\..*"/\1/')"
+          version="${base}.$((100 + ${{ github.run_number }}))"
+          sed -i "0,/^version = \".*\"/s//version = \"${version}\"/" apps/desktop-gpui/Cargo.toml
+          sed -i "/^name = \"cap-desktop-gpui\"$/{n;s/^version = \".*\"/version = \"${version}\"/}" apps/desktop-gpui/Cargo.lock
+          grep -m1 '^version = ' apps/desktop-gpui/Cargo.toml
+          echo "APP_VERSION=${version}" >> "$GITHUB_ENV"
+
       - name: Increase pagefile size
         uses: al-cheb/configure-pagefile-action@a3b6ebd6b634da88790d9c58d4b37a7f4a7b8708
         with:
@@ -112,20 +124,49 @@ jobs:
           path: apps/desktop-gpui/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
           if-no-files-found: error
 
-      - name: Create GitHub Release
+      # Installed copies read releases/latest/download/latest-windows-x86_64.json
+      # and only accept installers signed with the key in these secrets.
+      - name: Sign installer and write update metadata
+        if: github.ref == 'refs/heads/sayplay'
+        shell: bash
+        env:
+          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$TAURI_PRIVATE_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set; installed copies could not verify this release."
+            exit 1
+          fi
+          tag="v${APP_VERSION}-sayplay"
+          installer="$(ls apps/desktop-gpui/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe | head -1)"
+          mkdir -p release-assets
+          cp "$installer" release-assets/SayPlay-Recorder-setup.exe
+          bun run tauri signer sign release-assets/SayPlay-Recorder-setup.exe
+          test -s release-assets/SayPlay-Recorder-setup.exe.sig
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/SayPlay-Recorder-setup.exe" \
+          SIGNATURE="$(cat release-assets/SayPlay-Recorder-setup.exe.sig)" \
+          node -e 'require("fs").writeFileSync("release-assets/latest-windows-x86_64.json", JSON.stringify({
+            version: process.env.APP_VERSION,
+            notes: `SayPlay Recorder ${process.env.APP_VERSION}`,
+            url: process.env.URL,
+            signature: process.env.SIGNATURE,
+          }, null, 2) + "\n")'
+          cat release-assets/latest-windows-x86_64.json
+          echo "RELEASE_TAG=${tag}" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
         if: github.ref == 'refs/heads/sayplay'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="$(grep '^version = ' apps/desktop-gpui/Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')"
-          tag="v${version}-sayplay.${{ github.run_number }}"
-          installer="$(ls apps/desktop-gpui/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe | head -1)"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "$installer" --clobber
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+            gh release edit "$RELEASE_TAG" --draft=false --latest
           else
-            gh release create "$tag" "$installer" \
-              --title "SayPlay Recorder ${version}" \
-              --notes "Windows installer (unsigned). Based on Cap (AGPLv3). Studio + Screenshot only; no Instant/cloud." \
-              --draft
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --target "$GITHUB_SHA" \
+              --title "SayPlay Recorder ${APP_VERSION}" \
+              --notes "Windows installer: download SayPlay-Recorder-setup.exe (unsigned; SmartScreen: More info, then Run anyway). Installed copies update automatically. Based on Cap (AGPLv3)." \
+              --latest
           fi

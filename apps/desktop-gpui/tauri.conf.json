@@ -80,7 +80,7 @@
 				"installerIcon": "icons/icon.ico",
 				"installerHooks": "packaging/windows/installer-hooks.nsh",
 				"compression": "lzma",
-				"installMode": "both",
+				"installMode": "currentUser",
 				"languages": ["English", "Russian"]
 			},
 			"webviewInstallMode": {

@@ -62,10 +62,7 @@ pub(crate) use open_pricing;
 pub fn cycle_ui_mode(current: Mode) -> Mode {
     let modes = ui_modes();
     let current = coerce_ui_mode(current);
-    let index = modes
-        .iter()
-        .position(|&mode| mode == current)
-        .unwrap_or(0);
+    let index = modes.iter().position(|&mode| mode == current).unwrap_or(0);
     modes[(index + 1) % modes.len()]
 }
 
@@ -81,6 +78,9 @@ fn normalize_stored_mode() {
 
 #[cfg(not(sayplay_build))]
 fn normalize_stored_mode() {}
+
+#[cfg(sayplay_build)]
+const UPDATES_ENABLED_KEY: &str = "sayplayUpdatesEnabled";
 
 /// One-time store seeds so teachers get Studio Mode with mic + system audio.
 #[cfg(sayplay_build)]
@@ -112,9 +112,22 @@ pub fn apply_school_defaults() {
     seed("studioRecordingQuality", Value::String("ultra".into()));
     seed("maxFps", Value::Number(60.into()));
     seed("autoZoomOnClicks", Value::Bool(true));
-    seed("updateDownloadPolicy", Value::String("never".into()));
+    seed("updateDownloadPolicy", Value::String("auto".into()));
     seed("enableTelemetry", Value::Bool(false));
     seed("disableAutoOpenLinks", Value::Bool(true));
+
+    // Earlier builds seeded "never" while updates were switched off, so it
+    // was never the teacher's choice; turn updates on once.
+    if !general.contains_key(UPDATES_ENABLED_KEY) {
+        if general.get("updateDownloadPolicy") == Some(&Value::String("never".into())) {
+            set_store_setting(
+                GENERAL_SETTINGS,
+                "updateDownloadPolicy",
+                Value::String("auto".into()),
+            );
+        }
+        set_store_setting(GENERAL_SETTINGS, UPDATES_ENABLED_KEY, Value::Bool(true));
+    }
 
     crate::store::migrate_sayplay_excluded_window_titles();
 }

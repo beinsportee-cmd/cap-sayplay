@@ -53,7 +53,7 @@ Errors are summarized at the end of the output and written to `apps/desktop-gpui
 
 ### CI guardrails
 
-- **build-windows-sayplay** (push to `sayplay`, or manual): syntax check (under 1 min), then pagefile, setup, SayPlay `cargo check`, release compile, NSIS, and draft release. A newer push cancels the older run.
+- **build-windows-sayplay** (push to `sayplay`, or manual): syntax check (under 1 min), then pagefile, setup, SayPlay `cargo check`, release compile, NSIS, signed update files, and a published release that installed copies update from. A newer push cancels the older run.
 - **sayplay-gpui-compile** (any other branch, or a PR into `sayplay`): syntax check plus `cargo check` only. Push work-in-progress to a branch such as `sayplay-dev` to get a compile result without starting an installer build.
 - Compile errors appear as annotations on the run summary page, with file and line.
 - Upstream Cap's scheduled workflows (publish-nightly, A/V Sync, Engine verify, Verify recording, Instant reliability) are disabled on this fork. They need Cap's infrastructure and only add failed or stuck runs.
@@ -63,10 +63,16 @@ Windows builds are **unsigned**. SmartScreen: **More info → Run anyway**.
 ## Universal installer (one `.exe` for every PC)
 
 - **Architecture:** 64-bit only (`x86_64`). Works on Windows 10 (build 18362+) and Windows 11 — Intel/AMD PCs, not ARM-only laptops.
-- **Scope:** NSIS `installMode: both` — choose **install for all users** (recommended on shared school PCs) or current user only.
+- **Scope:** NSIS `installMode: currentUser` — installs into the teacher's own profile, needs no administrator rights, and updates without a Windows permission prompt. On a shared PC each teacher account installs it once.
 - **Output name after local build:** `dist/SayPlay-Recorder-<version>-win64-universal-setup.exe` — copy this single file to USB, network share, or email (size is large).
 
-Teachers without admin rights need IT to run **all users** once per machine.
+Builds before automatic updates installed for **all users** by default. Uninstall that copy (Settings → Apps) before installing a per-user build, otherwise both appear in the Start menu.
+
+## Automatic updates
+
+- Every push to `sayplay` publishes a GitHub release `v<version>-sayplay.<run>` whose app version is `0.6.<100 + run number>`, with `SayPlay-Recorder-setup.exe`, its `.sig`, and `latest-windows-x86_64.json`.
+- The app checks `releases/latest/download/latest-windows-x86_64.json` shortly after start, downloads a newer installer in the background, verifies its signature, and offers **Restart now** once no recording, export, import or transcription is running. Settings → General → Updates lets a teacher choose Automatic, Ask first or Never.
+- The signing key lives in the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`; its public half is `UPDATER_PUBLIC_KEY` in `apps/desktop-gpui/src/installer.rs`. Losing the private key means teachers must reinstall manually once with a build carrying a new public key.
 
 ## Build locally on Windows
 
