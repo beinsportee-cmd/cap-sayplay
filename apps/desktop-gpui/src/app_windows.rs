@@ -909,7 +909,8 @@ pub(crate) fn show_main_window_after_capture_pause(cx: &mut App) {
         open_onboarding(cx);
         return;
     }
-    cx.global_mut::<AppWindows>().main_hidden_by_app = false;
+    let reopened_from_tray =
+        std::mem::replace(&mut cx.global_mut::<AppWindows>().main_hidden_by_app, false);
     let resume_inputs = RecordingSession::global(cx).read(cx).phase == Phase::Idle;
     if resume_inputs {
         crate::feeds::Feeds::global(cx).update(cx, |feeds, cx| feeds.resume_camera_preview(cx));
@@ -932,6 +933,9 @@ pub(crate) fn show_main_window_after_capture_pause(cx: &mut App) {
         .update(cx, |view, window, cx| {
             if resume_inputs {
                 view.resume_device_restore(cx);
+                if reopened_from_tray {
+                    view.rescan_incomplete_recordings(window, cx);
+                }
             }
             if reset_target {
                 view.show_recorder(cx);

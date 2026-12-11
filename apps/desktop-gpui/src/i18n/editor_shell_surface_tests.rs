@@ -157,6 +157,10 @@ fn editor_shell_surfaces_match_the_literals_they_replaced() {
         (tr::editor::clips::import_error_title(), "Import Error"),
         (tr::editor::clips::import_existing(), "Existing recording"),
         (tr::editor::clips::import_mp4(), "MP4 Video…"),
+        (
+            tr::editor::clips::import_sayplay(),
+            "Cap project file (.sayplay)…",
+        ),
         (tr::editor::clips::importing(), "Importing…"),
         (tr::editor::clips::mp4_filter(), "MP4 Video"),
         (tr::editor::clips::record_new(), "Record a new clip"),
@@ -1006,6 +1010,11 @@ fn editor_shell_surfaces_match_the_literals_they_replaced() {
             "Move the playhead into this clip",
         ),
         (tr::editor::window::clip_menu::volume(), "Volume"),
+        (tr::editor::window::clip_menu::microphone(), "Microphone"),
+        (
+            tr::editor::window::clip_menu::system_audio(),
+            "System audio",
+        ),
         (tr::editor::window::crop(), "Crop"),
         (tr::editor::window::crop_tooltip(), "Crop Video"),
         (tr::editor::window::frame::add_tooltip(), "Add a frame"),

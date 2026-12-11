@@ -974,6 +974,11 @@ pub struct TimelineSegment {
     pub speed_audio_mode: Option<ClipSpeedAudioMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
+    /// The clip's microphone and system audio levels, on top of `volume`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_volume: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_volume: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_cursor: Option<bool>,
 }
@@ -1009,6 +1014,13 @@ pub fn clamp_timeline_to_sources(project: &mut ProjectConfiguration, recording_d
     }
 }
 
+fn clip_level(level: Option<f64>) -> f64 {
+    level
+        .filter(|level| level.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.0, 2.0)
+}
+
 // Clip speeds are 0.25x to 8x in the editor. A damaged project's zero,
 // non-finite or vanishingly small speed stretches the clip toward infinite
 // duration and hangs playback and export, so it reads as normal speed.
@@ -1031,10 +1043,20 @@ impl TimelineSegment {
     }
 
     pub fn volume(&self) -> f64 {
-        self.volume
-            .filter(|volume| volume.is_finite())
-            .unwrap_or(1.0)
-            .clamp(0.0, 2.0)
+        clip_level(self.volume)
+    }
+
+    pub fn mic_volume(&self) -> f64 {
+        clip_level(self.mic_volume)
+    }
+
+    pub fn system_volume(&self) -> f64 {
+        clip_level(self.system_volume)
+    }
+
+    /// Whether the clip plays its audio exactly as recorded.
+    pub fn has_default_audio_levels(&self) -> bool {
+        self.volume() == 1.0 && self.mic_volume() == 1.0 && self.system_volume() == 1.0
     }
 
     fn interpolate_time(&self, tick: f64) -> Option<f64> {
@@ -3402,6 +3424,8 @@ mod tests {
                     name: None,
                     speed_audio_mode: None,
                     volume: None,
+                    mic_volume: None,
+                    system_volume: None,
                     hide_cursor: None,
                 },
                 TimelineSegment {
@@ -3412,6 +3436,8 @@ mod tests {
                     name: None,
                     speed_audio_mode: None,
                     volume: None,
+                    mic_volume: None,
+                    system_volume: None,
                     hide_cursor: None,
                 },
             ],
@@ -4335,6 +4361,43 @@ mod tests {
     }
 
     #[test]
+    fn timeline_segment_source_levels_are_backward_compatible_and_bounded() {
+        let mut segment: TimelineSegment = serde_json::from_value(serde_json::json!({
+            "recordingSegment": 0,
+            "timescale": 1.0,
+            "start": 0.0,
+            "end": 4.0,
+            "volume": 0.5
+        }))
+        .unwrap();
+        assert_eq!((segment.mic_volume(), segment.system_volume()), (1.0, 1.0));
+        assert!(!segment.has_default_audio_levels());
+        let saved = serde_json::to_value(&segment).unwrap();
+        assert!(saved.get("micVolume").is_none() && saved.get("systemVolume").is_none());
+
+        segment.volume = None;
+        assert!(segment.has_default_audio_levels());
+        segment.mic_volume = Some(1.6);
+        segment.system_volume = Some(0.25);
+        assert!(!segment.has_default_audio_levels());
+        let saved = serde_json::to_string(&segment).unwrap();
+        assert!(saved.contains(r#""micVolume":1.6"#) && saved.contains(r#""systemVolume":0.25"#));
+        let restored: TimelineSegment = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            (restored.mic_volume(), restored.system_volume()),
+            (1.6, 0.25)
+        );
+        for (level, expected) in [(-1.0, 0.0), (3.0, 2.0), (f64::NAN, 1.0)] {
+            segment.mic_volume = Some(level);
+            segment.system_volume = Some(level);
+            assert_eq!(
+                (segment.mic_volume(), segment.system_volume()),
+                (expected, expected)
+            );
+        }
+    }
+
+    #[test]
     fn timeline_segment_speed_audio_mode_is_backward_compatible() {
         let legacy: TimelineSegment = serde_json::from_value(serde_json::json!({
             "recordingSegment": 0,
@@ -4492,6 +4555,8 @@ mod tests {
             name: None,
             speed_audio_mode: None,
             volume: None,
+            mic_volume: None,
+            system_volume: None,
             hide_cursor: hide_cursor.then_some(true),
         }
     }

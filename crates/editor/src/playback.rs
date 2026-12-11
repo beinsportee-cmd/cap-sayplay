@@ -64,6 +64,8 @@ fn clip_audio_changed(previous: &ProjectConfiguration, next: &ProjectConfigurati
             segment.timescale,
             segment.speed_audio_mode,
             segment.volume(),
+            segment.mic_volume(),
+            segment.system_volume(),
             offsets.mic,
             offsets.system_audio,
         )

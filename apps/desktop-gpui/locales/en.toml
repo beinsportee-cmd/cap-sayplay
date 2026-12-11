@@ -2298,6 +2298,7 @@ import_error = { text = "Failed to import clip: {message}", context = "{message}
 import_error_title = "Import Error"
 import_existing = "Existing recording"
 import_mp4 = "MP4 Video…"
+import_sayplay = { text = "Cap project file (.sayplay)…", context = "Import menu item that adds the clips of a shared .sayplay project file to this project. Cap is the product name." }
 importing = "Importing…"
 mp4_filter = { text = "MP4 Video", context = "File type filter name in the file picker." }
 prepare_controls_failed = "Could not prepare the recording controls: {error}"
@@ -2833,6 +2834,7 @@ keep_pitch = "Keep pitch"
 match_speed = "Match speed"
 merge_next = "Merge with next clip"
 merge_previous = "Merge with previous clip"
+microphone = { text = "Microphone", context = "Clip menu slider: this clip's microphone level, in percent." }
 mute = "Mute"
 mute_clip = "Mute clip"
 mute_clip_description = "Silence this clip's audio"
@@ -2840,6 +2842,7 @@ rename = "Rename clip"
 speed = { text = "SPEED", context = "Section heading in the clip menu, written in capitals." }
 split = "Split at playhead"
 split_hint = "Move the playhead into this clip"
+system_audio = { text = "System audio", context = "Clip menu slider: this clip's computer sound level, in percent." }
 volume = "Volume"
 transition = { text = "TRANSITION", context = "Section heading in the clip menu, written in capitals." }
 transition_none = { text = "None", context = "Transition chip: no transition before this clip." }

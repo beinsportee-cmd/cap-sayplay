@@ -1946,6 +1946,8 @@ pub fn ensure_timeline(project: &mut ProjectConfiguration, clip_display_duration
                 speed_audio_mode: None,
                 hide_cursor: None,
                 volume: None,
+                mic_volume: None,
+                system_volume: None,
             })
             .collect(),
         transitions: Vec::new(),
@@ -2687,6 +2689,37 @@ pub fn set_clip_volume(timeline: &mut TimelineConfiguration, index: usize, volum
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClipSource {
+    Microphone,
+    SystemAudio,
+}
+
+/// One source's level in the clip, on top of its overall volume.
+pub fn set_clip_source_volume(
+    timeline: &mut TimelineConfiguration,
+    index: usize,
+    source: ClipSource,
+    volume: f64,
+) -> bool {
+    if !volume.is_finite() {
+        return false;
+    }
+    let Some(segment) = timeline.segments.get_mut(index) else {
+        return false;
+    };
+    let volume = volume.clamp(0.0, 2.0);
+    let (current, stored) = match source {
+        ClipSource::Microphone => (segment.mic_volume(), &mut segment.mic_volume),
+        ClipSource::SystemAudio => (segment.system_volume(), &mut segment.system_volume),
+    };
+    if current == volume {
+        return false;
+    }
+    *stored = (volume != 1.0).then_some(volume);
+    true
+}
+
 pub fn set_clip_muted(timeline: &mut TimelineConfiguration, index: usize, muted: bool) -> bool {
     let Some(segment) = timeline.segments.get_mut(index) else {
         return false;
@@ -2844,6 +2877,8 @@ pub fn merge_clip_segments(
     left.end = right.end;
     left.speed_audio_mode = settings.speed_audio_mode;
     left.volume = settings.volume;
+    left.mic_volume = settings.mic_volume;
+    left.system_volume = settings.system_volume;
     left.hide_cursor = settings.hide_cursor;
 
     // `transitionsAfterClipMerge`: the merged boundary's transition is gone,
@@ -3218,6 +3253,8 @@ mod tests {
                 muted: false,
                 cursor_hidden: false,
                 volume: 1.,
+                mic_volume: 1.,
+                system_volume: 1.,
                 recording_clip: 0,
                 holds: Arc::from(&[][..]),
                 transition_in: None,
@@ -4942,6 +4979,87 @@ mod tests {
         assert_eq!(timeline.segments[1].volume(), 2.0);
         assert!(set_clip_volume(timeline, 1, 1.0));
         assert_eq!(timeline.segments[1].volume, None);
+    }
+
+    #[test]
+    fn clip_source_levels_survive_split_and_merge_and_stay_per_clip() {
+        let mut config = two_clip_config();
+        let timeline = config.timeline.as_mut().unwrap();
+        assert!(set_clip_source_volume(
+            timeline,
+            0,
+            ClipSource::Microphone,
+            1.5
+        ));
+        assert!(set_clip_source_volume(
+            timeline,
+            0,
+            ClipSource::SystemAudio,
+            0.2
+        ));
+        assert!(!set_clip_source_volume(
+            timeline,
+            0,
+            ClipSource::SystemAudio,
+            0.2
+        ));
+        assert!(split_clip_segment(timeline, 4.0, None));
+        let levels = |segment: &TimelineSegment| (segment.mic_volume(), segment.system_volume());
+        assert_eq!(levels(&timeline.segments[0]), (1.5, 0.2));
+        assert_eq!(levels(&timeline.segments[1]), (1.5, 0.2));
+        assert_eq!(levels(&timeline.segments[2]), (1.0, 1.0));
+
+        assert!(set_clip_source_volume(
+            timeline,
+            1,
+            ClipSource::Microphone,
+            0.0
+        ));
+        assert_eq!(levels(&timeline.segments[0]), (1.5, 0.2));
+        assert_eq!(
+            merge_clip_segments(timeline, 1, ClipMergeDirection::Previous),
+            Some(0)
+        );
+        assert_eq!(levels(&timeline.segments[0]), (0.0, 0.2));
+
+        assert!(!set_clip_source_volume(
+            timeline,
+            0,
+            ClipSource::Microphone,
+            f64::NAN
+        ));
+        assert!(!set_clip_source_volume(
+            timeline,
+            99,
+            ClipSource::Microphone,
+            0.5
+        ));
+        assert!(set_clip_source_volume(
+            timeline,
+            0,
+            ClipSource::SystemAudio,
+            3.0
+        ));
+        assert_eq!(timeline.segments[0].system_volume(), 2.0);
+        assert!(set_clip_source_volume(
+            timeline,
+            0,
+            ClipSource::Microphone,
+            1.0
+        ));
+        assert!(set_clip_source_volume(
+            timeline,
+            0,
+            ClipSource::SystemAudio,
+            1.0
+        ));
+        assert_eq!(
+            (
+                timeline.segments[0].mic_volume,
+                timeline.segments[0].system_volume
+            ),
+            (None, None)
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::{AudioRenderer, SegmentMedia};
+use crate::{AudioRenderer, SegmentMedia, audio::ClipSourceGains};
 use cap_audio::{
     AudioData, AudioRendererTrack, AudioSampleSource, AudioStream, AudioStreamError, ChunkRead,
     StereoMode, VOICE_PREROLL_SAMPLES, VOICE_PROFILE_SAMPLES, VOICE_WINDOW_PADDING_SAMPLES,
@@ -467,6 +467,7 @@ impl ExportAudioSources {
         &mut self,
         project: &ProjectConfiguration,
         clip_index: u32,
+        levels: ClipSourceGains,
         cursor: usize,
         samples: usize,
         output: &mut [f32],
@@ -562,11 +563,14 @@ impl ExportAudioSources {
                 };
                 AudioRendererTrack {
                     data: view,
-                    gain: if project.audio.mute || gain < -30.0 {
-                        f32::NEG_INFINITY
-                    } else {
-                        gain
-                    },
+                    gain: levels.apply(
+                        if project.audio.mute || gain < -30.0 {
+                            f32::NEG_INFINITY
+                        } else {
+                            gain
+                        },
+                        track.mic,
+                    ),
                     stereo_mode: if !track.mic {
                         StereoMode::Stereo
                     } else {
@@ -1101,6 +1105,8 @@ mod tests {
             speed_audio_mode: None,
             hide_cursor: None,
             volume: None,
+            mic_volume: None,
+            system_volume: None,
         }
     }
 
@@ -1436,6 +1442,7 @@ mod tests {
                         .render(
                             &project,
                             clip as u32,
+                            crate::audio::ClipSourceGains::default(),
                             cursor,
                             EXPORT_AUDIO_BLOCK_SAMPLES,
                             &mut output,
@@ -1486,6 +1493,72 @@ mod tests {
     #[test]
     fn clip_volume_matches_preview_in_streaming_exports_and_transitions() {
         assert_bounded_sink_variants(22..26, &[1, 997, 4_800, 48_001]);
+    }
+
+    #[test]
+    fn clip_source_levels_match_preview_in_streaming_exports_and_transitions() {
+        assert_bounded_sink_variants(32..36, &[1, 997, 4_800, 48_001]);
+    }
+
+    #[test]
+    fn clip_source_levels_act_like_the_project_track_gains() {
+        ffmpeg::init().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let paths =
+            ["mic.wav", "system.wav", "incoming.wav"].map(|name| directory.path().join(name));
+        for ((path, frames), channels) in paths.iter().zip([17_003, 9_007, 23_013]).zip([1, 2, 2]) {
+            write_wav(path, frames, channels);
+        }
+        let data = paths
+            .iter()
+            .map(|path| Arc::new(AudioData::from_file(path).unwrap()))
+            .collect::<Vec<_>>();
+        let preview = |project: &ProjectConfiguration| {
+            let (mut reference, _) = fixture(&paths, &data);
+            reference.set_playhead(0.0, project);
+            let mut samples = Vec::new();
+            for _ in 0..256 {
+                let Some((_, chunk)) = reference.render_frame_raw(4_800, project) else {
+                    return samples;
+                };
+                samples.extend(chunk.iter().map(|value| value.to_bits()));
+            }
+            panic!("preview never ended");
+        };
+        let with_levels = |mic: f64, system: f64| {
+            let mut project = project();
+            for segment in &mut project.timeline.as_mut().unwrap().segments {
+                segment.mic_volume = Some(mic);
+                segment.system_volume = Some(system);
+            }
+            project
+        };
+        let with_gains = |mic_db: f32, system_db: f32| {
+            let mut project = project();
+            project.audio.mic_volume_db = mic_db;
+            project.audio.system_volume_db = system_db;
+            project
+        };
+
+        let unchanged = preview(&project());
+        assert_eq!(preview(&with_levels(1.0, 1.0)), unchanged);
+        let half_mic = preview(&with_levels(0.5, 1.0));
+        assert_ne!(half_mic, unchanged);
+        assert_eq!(
+            half_mic,
+            preview(&with_gains((20.0 * 0.5f64.log10()) as f32, 0.0))
+        );
+        assert_eq!(
+            preview(&with_levels(1.0, 0.0)),
+            preview(&with_gains(0.0, f32::NEG_INFINITY))
+        );
+        assert_eq!(
+            preview(&with_levels(0.0, 2.0)),
+            preview(&with_gains(
+                f32::NEG_INFINITY,
+                (20.0 * 2.0f64.log10()) as f32
+            ))
+        );
     }
 
     #[test]
@@ -2012,6 +2085,26 @@ mod tests {
                         timeline.transitions.push(ClipTransition {
                             segment_index: 1,
                             kind: ClipTransitionType::CrossFade,
+                            duration: 0.131_234_567,
+                        });
+                    }
+                }
+                32..=35 => {
+                    project.audio.improve = variant >= 33;
+                    let timeline = project.timeline.as_mut().unwrap();
+                    timeline.segments[0].mic_volume = Some(if variant == 35 { 0.0 } else { 0.5 });
+                    timeline.segments[0].system_volume = Some(1.5);
+                    timeline.segments[1].mic_volume = Some(2.0);
+                    timeline.segments[1].system_volume = Some(0.25);
+                    timeline.segments[1].volume = Some(0.5);
+                    if variant >= 34 {
+                        timeline.transitions.push(ClipTransition {
+                            segment_index: 1,
+                            kind: if variant == 34 {
+                                ClipTransitionType::CrossFade
+                            } else {
+                                ClipTransitionType::FadeThroughBlack
+                            },
                             duration: 0.131_234_567,
                         });
                     }

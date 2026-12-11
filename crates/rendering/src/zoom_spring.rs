@@ -1877,6 +1877,8 @@ mod tests {
                 speed_audio_mode: None,
                 hide_cursor: None,
                 volume: None,
+                mic_volume: None,
+                system_volume: None,
             },
             TimelineSegment {
                 recording_clip: 0,
@@ -1887,6 +1889,8 @@ mod tests {
                 speed_audio_mode: None,
                 hide_cursor: None,
                 volume: None,
+                mic_volume: None,
+                system_volume: None,
             },
         ];
         config.transitions = vec![ClipTransition {
@@ -2345,6 +2349,8 @@ mod tests {
                 speed_audio_mode: None,
                 hide_cursor: None,
                 volume: None,
+                mic_volume: None,
+                system_volume: None,
             }];
             let cursor = CursorEvents {
                 moves: vec![
@@ -2720,6 +2726,8 @@ mod tests {
                 name: None,
                 speed_audio_mode: None,
                 volume: None,
+                mic_volume: None,
+                system_volume: None,
                 hide_cursor: None,
             });
         }
@@ -3070,6 +3078,8 @@ mod tests {
                 speed_audio_mode: None,
                 hide_cursor: None,
                 volume: None,
+                mic_volume: None,
+                system_volume: None,
             }],
             transitions: vec![],
             zoom_segments: vec![],
@@ -3131,6 +3141,8 @@ mod tests {
                     speed_audio_mode: None,
                     hide_cursor: None,
                     volume: None,
+                    mic_volume: None,
+                    system_volume: None,
                 },
                 TimelineSegment {
                     recording_clip: 0,
@@ -3141,6 +3153,8 @@ mod tests {
                     speed_audio_mode: None,
                     hide_cursor: None,
                     volume: None,
+                    mic_volume: None,
+                    system_volume: None,
                 },
             ],
             transitions: vec![ClipTransition {

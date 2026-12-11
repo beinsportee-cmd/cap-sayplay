@@ -158,6 +158,8 @@ struct SpeedAudioProcessorKey {
     mic_stereo_mode: u8,
     mic_offset_bits: u32,
     system_offset_bits: u32,
+    clip_mic_volume_bits: u64,
+    clip_system_volume_bits: u64,
 }
 
 struct SpeedAudioProcessorSlot {
@@ -183,6 +185,7 @@ struct SpeedAudioProcessor {
     timescale: f64,
     flushed: bool,
     voice_enhancement: VoiceEnhancementCache,
+    levels: ClipSourceGains,
 }
 
 impl AudioRenderer {
@@ -303,6 +306,7 @@ impl AudioRenderer {
                 let rendered = sources.render(
                     project,
                     self.cursor.clip_index,
+                    ClipSourceGains::default(),
                     self.cursor.samples + written,
                     count,
                     &mut output[..count * 2],
@@ -366,6 +370,7 @@ impl AudioRenderer {
                             sources.render(
                                 project,
                                 source.segment.recording_clip,
+                                ClipSourceGains::of(source.segment),
                                 self.playhead_to_samples(source.source_time) + span_offset,
                                 count,
                                 output,
@@ -390,6 +395,7 @@ impl AudioRenderer {
                             sources.render(
                                 project,
                                 outgoing.segment.recording_clip,
+                                ClipSourceGains::of(outgoing.segment),
                                 self.playhead_to_samples(outgoing.source_time) + span_offset,
                                 count,
                                 outgoing_buffer,
@@ -400,6 +406,7 @@ impl AudioRenderer {
                             sources.render(
                                 project,
                                 incoming.segment.recording_clip,
+                                ClipSourceGains::of(incoming.segment),
                                 self.playhead_to_samples(incoming.source_time) + span_offset,
                                 count,
                                 incoming_buffer,
@@ -685,7 +692,14 @@ impl AudioRenderer {
         out_offset: usize,
         out: &mut [f32],
     ) -> usize {
-        self.render_chunk_at_cursor(project, self.cursor, samples, out_offset, out)
+        self.render_chunk_at_cursor(
+            project,
+            self.cursor,
+            ClipSourceGains::default(),
+            samples,
+            out_offset,
+            out,
+        )
     }
 
     fn render_segment_chunk(
@@ -701,7 +715,14 @@ impl AudioRenderer {
                 return 0;
             }
             let cursor = source_cursor(source, self.playhead_to_samples(source.source_time));
-            self.render_chunk_at_cursor(project, cursor, samples, out_offset, out)
+            self.render_chunk_at_cursor(
+                project,
+                cursor,
+                ClipSourceGains::of(source.segment),
+                samples,
+                out_offset,
+                out,
+            )
         } else {
             self.render_speed_audio_chunk(project, source, samples, out_offset, out)
         };
@@ -756,6 +777,8 @@ impl AudioRenderer {
             mic_stereo_mode: project_stereo_mode_key(&project.audio.mic_stereo_mode),
             mic_offset_bits: offsets.mic.to_bits(),
             system_offset_bits: offsets.system_audio.to_bits(),
+            clip_mic_volume_bits: source.segment.mic_volume().to_bits(),
+            clip_system_volume_bits: source.segment.system_volume().to_bits(),
         };
         let requested_source_sample = source.source_time * Self::SAMPLE_RATE as f64;
         self.speed_audio_use_counter = self.speed_audio_use_counter.saturating_add(1);
@@ -827,6 +850,7 @@ impl AudioRenderer {
         &mut self,
         project: &ProjectConfiguration,
         cursor: AudioRendererCursor,
+        levels: ClipSourceGains,
         samples: usize,
         out_offset: usize,
         out: &mut [f32],
@@ -835,11 +859,55 @@ impl AudioRenderer {
             &self.data,
             project,
             cursor,
+            levels,
             samples,
             out_offset,
             out,
             &mut self.voice_enhancement,
         )
+    }
+}
+
+/// A clip's microphone and system audio levels as dB added to the project's
+/// track gains. Added at mixing only, after the Studio Sound decision, so
+/// preview and export enhance the same audio; the default adds 0 dB, which
+/// leaves every gain bit-identical.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ClipSourceGains {
+    mic_db: f32,
+    system_db: f32,
+}
+
+impl ClipSourceGains {
+    pub(crate) fn of(segment: &cap_project::TimelineSegment) -> Self {
+        Self::from_levels(segment.mic_volume(), segment.system_volume())
+    }
+
+    fn from_levels(mic: f64, system: f64) -> Self {
+        let db = |level: f64| {
+            if level > 0.0 {
+                (20.0 * level.log10()) as f32
+            } else {
+                f32::NEG_INFINITY
+            }
+        };
+        Self {
+            mic_db: db(mic),
+            system_db: db(system),
+        }
+    }
+
+    pub(crate) fn apply(self, gain: f32, microphone: bool) -> f32 {
+        let clip = if microphone {
+            self.mic_db
+        } else {
+            self.system_db
+        };
+        if clip == f32::NEG_INFINITY {
+            f32::NEG_INFINITY
+        } else {
+            gain + clip
+        }
     }
 }
 
@@ -864,6 +932,7 @@ fn render_audio_data_chunk(
     data: &[AudioSegment],
     project: &ProjectConfiguration,
     cursor: AudioRendererCursor,
+    levels: ClipSourceGains,
     samples: usize,
     out_offset: usize,
     out: &mut [f32],
@@ -920,6 +989,10 @@ fn render_audio_data_chunk(
         .collect::<Vec<_>>();
 
     if !project.audio.improve || project.audio.mute {
+        let mut track_datas = track_datas;
+        for (track, data) in tracks.iter().zip(&mut track_datas) {
+            data.gain = levels.apply(data.gain, track.is_microphone);
+        }
         return cap_audio::render_audio(&track_datas, cursor.samples, samples, out_offset, out);
     }
     let clip_key = cursor.clip_index as usize;
@@ -962,12 +1035,13 @@ fn render_audio_data_chunk(
                     .map_or(VoiceSource::Original(track.data), VoiceSource::Enhanced)
             })
             .collect::<Vec<_>>();
-        let mixed = track_datas
+        let mixed = tracks
             .iter()
+            .zip(&track_datas)
             .zip(&sources)
-            .map(|(track, source)| AudioRendererTrack {
+            .map(|((segment_track, track), source)| AudioRendererTrack {
                 data: source,
-                gain: track.gain,
+                gain: levels.apply(track.gain, segment_track.is_microphone),
                 stereo_mode: match track.stereo_mode {
                     StereoMode::Stereo => StereoMode::Stereo,
                     StereoMode::MonoL => StereoMode::MonoL,
@@ -1104,6 +1178,10 @@ impl SpeedAudioProcessor {
             timescale,
             flushed: false,
             voice_enhancement: VoiceEnhancementCache::default(),
+            levels: ClipSourceGains::from_levels(
+                f64::from_bits(key.clip_mic_volume_bits),
+                f64::from_bits(key.clip_system_volume_bits),
+            ),
         })
     }
 
@@ -1167,6 +1245,7 @@ impl SpeedAudioProcessor {
                 timescale: self.timescale,
                 samples: self.input_samples,
             },
+            self.levels,
             samples,
             0,
             &mut self.input_data,
@@ -3447,6 +3526,8 @@ mod tests {
                         speed_audio_mode: None,
                         hide_cursor: None,
                         volume: None,
+                        mic_volume: None,
+                        system_volume: None,
                     },
                     TimelineSegment {
                         recording_clip: 0,
@@ -3457,6 +3538,8 @@ mod tests {
                         speed_audio_mode: None,
                         hide_cursor: None,
                         volume: None,
+                        mic_volume: None,
+                        system_volume: None,
                     },
                     TimelineSegment {
                         recording_clip: 0,
@@ -3467,6 +3550,8 @@ mod tests {
                         speed_audio_mode: None,
                         hide_cursor: None,
                         volume: None,
+                        mic_volume: None,
+                        system_volume: None,
                     },
                     TimelineSegment {
                         recording_clip: 1,
@@ -3477,6 +3562,8 @@ mod tests {
                         speed_audio_mode: None,
                         hide_cursor: None,
                         volume: None,
+                        mic_volume: None,
+                        system_volume: None,
                     },
                     TimelineSegment {
                         recording_clip: 1,
@@ -3487,6 +3574,8 @@ mod tests {
                         speed_audio_mode: None,
                         hide_cursor: None,
                         volume: None,
+                        mic_volume: None,
+                        system_volume: None,
                     },
                     TimelineSegment {
                         recording_clip: 1,
@@ -3497,6 +3586,8 @@ mod tests {
                         speed_audio_mode: None,
                         hide_cursor: None,
                         volume: None,
+                        mic_volume: None,
+                        system_volume: None,
                     },
                 ],
                 transitions: Vec::new(),
@@ -3955,6 +4046,8 @@ mod tests {
             speed_audio_mode: None,
             hide_cursor: None,
             volume: None,
+            mic_volume: None,
+            system_volume: None,
         }
     }
 

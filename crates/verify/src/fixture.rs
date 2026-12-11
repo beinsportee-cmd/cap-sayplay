@@ -313,6 +313,8 @@ pub fn write_project_files(
             speed_audio_mode: None,
             hide_cursor: None,
             volume: None,
+            mic_volume: None,
+            system_volume: None,
         });
         clips.push(ClipConfiguration {
             index: i as u32,

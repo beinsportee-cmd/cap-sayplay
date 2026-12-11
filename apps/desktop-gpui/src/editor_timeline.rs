@@ -1208,6 +1208,8 @@ pub enum SegmentDetail {
         /// `hideCursor`: the cursor (and its ripples) fade out for this clip.
         cursor_hidden: bool,
         volume: f64,
+        mic_volume: f64,
+        system_volume: f64,
         recording_clip: u32,
         /// Held (paused) windows inside this clip's on-screen box, in output
         /// time (`TL/ClipTrack.tsx:658-666`).
@@ -1742,6 +1744,8 @@ fn clip_rows(
                     muted: clip_is_muted(segment) || segment.volume() == 0.0,
                     cursor_hidden: segment.hides_cursor(),
                     volume: segment.volume(),
+                    mic_volume: segment.mic_volume(),
+                    system_volume: segment.system_volume(),
                     recording_clip: segment.recording_clip,
                     holds: inner_holds,
                     transition_in: timeline.effective_transition(index).map(|transition| {
@@ -3350,13 +3354,15 @@ fn render_waveform(
         source_start: segment_start,
         timescale,
         volume,
+        mic_volume,
+        system_volume,
         ..
     } = segment.detail
     else {
         return div().into_any_element();
     };
-    let mic_scale = gain_to_scale(model.mic_volume_db) * volume;
-    let system_scale = gain_to_scale(model.system_volume_db) * volume;
+    let mic_scale = gain_to_scale(model.mic_volume_db) * volume * mic_volume;
+    let system_scale = gain_to_scale(model.system_volume_db) * volume * system_volume;
     let timeline_start = segment.start;
     let output_duration = (segment.end - segment.start).max(0.0001);
     let holds: Vec<(f64, f64)> = holds

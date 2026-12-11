@@ -1826,6 +1826,19 @@ impl MainWindow {
         self.scan_incomplete_recordings(window, cx, std::time::Duration::from_secs(2));
     }
 
+    /// Closing the window only hides it in the tray, so the start-up check
+    /// alone would miss a recording interrupted since; reopening looks again.
+    pub(crate) fn rescan_incomplete_recordings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recovery_pending {
+            return;
+        }
+        self.scan_incomplete_recordings(window, cx, std::time::Duration::ZERO);
+    }
+
     fn scan_incomplete_recordings(
         &mut self,
         window: &mut Window,

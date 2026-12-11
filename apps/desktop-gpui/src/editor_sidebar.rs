@@ -715,6 +715,7 @@ pub enum SliderKey {
     Camera(CameraSlider),
     Audio(AudioSlider),
     ClipVolume(usize),
+    ClipSourceVolume(crate::editor_edits::ClipSource, usize),
     Cursor(CursorSlider),
     Caption(CaptionSlider),
     Keyboard(KeyboardSlider),
@@ -1279,7 +1280,7 @@ impl EditorWindow {
             SliderKey::Grade(_, slider) => slider.limits(),
             SliderKey::Camera(slider) => slider.limits(),
             SliderKey::Audio(slider) => slider.limits(),
-            SliderKey::ClipVolume(_) => (0., 200., 1.),
+            SliderKey::ClipVolume(_) | SliderKey::ClipSourceVolume(..) => (0., 200., 1.),
             SliderKey::Cursor(slider) => slider.limits(),
             SliderKey::Caption(slider) => slider.limits(),
             SliderKey::Keyboard(slider) => slider.limits(),
@@ -1309,6 +1310,18 @@ impl EditorWindow {
                 .as_ref()
                 .and_then(|timeline| timeline.segments.get(index))
                 .map_or(100., |segment| (segment.volume() * 100.) as f32),
+            SliderKey::ClipSourceVolume(source, index) => self
+                .project
+                .timeline
+                .as_ref()
+                .and_then(|timeline| timeline.segments.get(index))
+                .map_or(100., |segment| {
+                    let level = match source {
+                        crate::editor_edits::ClipSource::Microphone => segment.mic_volume(),
+                        crate::editor_edits::ClipSource::SystemAudio => segment.system_volume(),
+                    };
+                    (level * 100.) as f32
+                }),
             SliderKey::Cursor(slider) => slider.read(&project),
             SliderKey::Caption(slider) => slider.read(&project),
             SliderKey::Keyboard(slider) => slider.read(&project),
@@ -1339,6 +1352,9 @@ impl EditorWindow {
             SliderKey::Audio(slider) => self.apply_audio_slider(slider, value, window, cx),
             SliderKey::ClipVolume(index) => {
                 self.set_clip_volume(index, f64::from(value) / 100., window, cx)
+            }
+            SliderKey::ClipSourceVolume(source, index) => {
+                self.set_clip_source_volume(index, source, f64::from(value) / 100., window, cx)
             }
             SliderKey::Cursor(slider) => self.apply_cursor_slider(slider, value, window, cx),
             SliderKey::Caption(slider) => self.apply_caption_slider(slider, value, window, cx),

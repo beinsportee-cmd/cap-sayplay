@@ -302,6 +302,8 @@ pub fn base_config(durations: &[f64]) -> ProjectConfiguration {
                 name: None,
                 speed_audio_mode: None,
                 volume: None,
+                mic_volume: None,
+                system_volume: None,
                 hide_cursor: None,
             })
             .collect(),

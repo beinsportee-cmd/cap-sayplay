@@ -74,7 +74,7 @@ impl PreparingAudioSources {
                 || segment.start != 0.0
                 || segment.timescale != 1.0
                 || segment.speed_audio_mode.is_some()
-                || segment.volume() != 1.0
+                || !segment.has_default_audio_levels()
                 || !segment.end.is_finite()
                 || segment.end <= 0.0
             {

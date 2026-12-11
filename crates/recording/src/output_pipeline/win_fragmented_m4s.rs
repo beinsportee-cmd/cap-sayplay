@@ -107,11 +107,16 @@ impl FrameDropTracker {
     }
 }
 
+/// Long enough for a slow laptop to encode a full buffer of queued frames:
+/// giving up early skips the encoder's finish and leaves the last fragment
+/// and the manifest unwritten.
+const ENCODER_FINISH_TIMEOUT: Duration = Duration::from_secs(120);
+
 fn finish_encoder_thread(
     handle: JoinHandle<anyhow::Result<()>>,
     label: &str,
 ) -> BlockingThreadFinish {
-    wait_for_blocking_thread_finish(handle, Duration::from_secs(5), label)
+    wait_for_blocking_thread_finish(handle, ENCODER_FINISH_TIMEOUT, label)
 }
 
 trait FinishableEncoderState {

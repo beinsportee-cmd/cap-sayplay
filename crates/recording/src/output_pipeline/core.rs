@@ -5058,7 +5058,9 @@ impl OutputPipeline {
                 Ok(()) => None,
             }
         } else {
-            const PIPELINE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+            // Above the Windows encoder's own finish limit plus the drain:
+            // a slow laptop still writing its queued frames is not a failure.
+            const PIPELINE_STOP_TIMEOUT: Duration = Duration::from_secs(180);
             match tokio::time::timeout(PIPELINE_STOP_TIMEOUT, self.done_fut.clone()).await {
                 Ok(Err(error)) if error.is_caused_by::<PipelineStoppedByUser>() => None,
                 Ok(Err(error)) if error.is_caused_by::<OopMediaFailureAfterJoin>() => {

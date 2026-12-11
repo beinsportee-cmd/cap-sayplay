@@ -2787,6 +2787,8 @@ impl RecoveryManager {
                     speed_audio_mode: None,
                     hide_cursor: None,
                     volume: None,
+                    mic_volume: None,
+                    system_volume: None,
                 })
             })
             .collect();

@@ -84,7 +84,7 @@ pub async fn pick_project_file(cx: &mut AsyncApp) -> Option<PathBuf> {
     crate::import::pick_import_file(&[(tr::project_file::filter(), FILTER_EXTENSIONS)], cx).await
 }
 
-fn open_error_message(error: ProjectFileError) -> String {
+pub(crate) fn open_error_message(error: ProjectFileError) -> String {
     match error {
         ProjectFileError::NotAProject => {
             tr::settings::recordings::open_project_invalid().to_string()

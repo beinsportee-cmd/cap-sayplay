@@ -460,6 +460,8 @@ pub fn preflight(path: &std::path::Path) -> Result<ProjectSummary, String> {
                     speed_audio_mode: None,
                     hide_cursor: None,
                     volume: None,
+                    mic_volume: None,
+                    system_volume: None,
                 })
                 .collect(),
             // `TimelineConfiguration` has no `Default`, so the eight other
@@ -1680,7 +1682,7 @@ const CLIP_TRANSITION_DURATIONS: [f64; 4] = [0.25, 0.5, 1.0, 1.5];
 const TEXT_MENU_WIDTH: f32 = 250.;
 /// Roughly the menu's laid-out height; only decides which side of its anchor
 /// the card opens on.
-const CLIP_MENU_HEIGHT_ESTIMATE: f32 = 440.;
+const CLIP_MENU_HEIGHT_ESTIMATE: f32 = 500.;
 
 /// The clip settings menu (`ClipSettingsControl`, `TL/ClipTrack.tsx`), opened
 /// from the clip's cog or by right-clicking the clip.
@@ -8439,6 +8441,24 @@ impl EditorWindow {
         self.note_edit("clip-volume", Some(TrackKind::Clip));
     }
 
+    pub(crate) fn set_clip_source_volume(
+        &mut self,
+        index: usize,
+        source: edits::ClipSource,
+        volume: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(timeline) = self.project.timeline.as_mut() else {
+            return;
+        };
+        if !edits::set_clip_source_volume(timeline, index, source, volume) {
+            return;
+        }
+        self.project_changed(window, cx);
+        self.note_edit("clip-source-volume", Some(TrackKind::Clip));
+    }
+
     fn set_clip_muted(
         &mut self,
         index: usize,
@@ -8653,6 +8673,9 @@ impl EditorWindow {
         let audio_mode = segment.speed_audio_mode.unwrap_or_default();
         let cursor_hidden = segment.hides_cursor();
         let normal_speed = (timescale - 1.0).abs() < f64::EPSILON;
+        let separate_sources = self
+            .summary()
+            .is_some_and(|summary| summary.has_microphone && summary.has_system_audio);
         let title = match self.timeline.clips.get(index).map(|clip| &clip.detail) {
             Some(timeline::SegmentDetail::Clip { name, .. }) => name.clone(),
             _ => SharedString::from(crate::editor_clips::display_name(&timeline.segments, index)),
@@ -8827,6 +8850,34 @@ impl EditorWindow {
                         muted,
                         cx,
                     ))
+                    .children(
+                        separate_sources
+                            .then(|| {
+                                [
+                                    (
+                                        tr::editor::window::clip_menu::microphone(),
+                                        edits::ClipSource::Microphone,
+                                    ),
+                                    (
+                                        tr::editor::window::clip_menu::system_audio(),
+                                        edits::ClipSource::SystemAudio,
+                                    ),
+                                ]
+                                .map(|(label, source)| {
+                                    self.slider_field_disabled(
+                                        label,
+                                        crate::editor_sidebar::SliderKey::ClipSourceVolume(
+                                            source, index,
+                                        ),
+                                        "%",
+                                        muted,
+                                        cx,
+                                    )
+                                })
+                            })
+                            .into_iter()
+                            .flatten(),
+                    )
                     .child(if normal_speed {
                         clip_menu_toggle_row(
                             &theme,
@@ -13529,6 +13580,8 @@ mod tests {
                     speed_audio_mode: None,
                     hide_cursor: None,
                     volume: None,
+                    mic_volume: None,
+                    system_volume: None,
                 }],
                 transitions: Vec::new(),
                 zoom_segments: Vec::new(),
@@ -13584,6 +13637,8 @@ mod tests {
                         speed_audio_mode: None,
                         hide_cursor: None,
                         volume: None,
+                        mic_volume: None,
+                        system_volume: None,
                     },
                     cap_project::TimelineSegment {
                         recording_clip: 0,
@@ -13594,6 +13649,8 @@ mod tests {
                         speed_audio_mode: None,
                         hide_cursor: None,
                         volume: None,
+                        mic_volume: None,
+                        system_volume: None,
                     },
                 ],
                 transitions: Vec::new(),

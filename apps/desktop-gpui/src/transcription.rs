@@ -2003,6 +2003,8 @@ pub fn apply_caption_result(
                 speed_audio_mode: None,
                 hide_cursor: None,
                 volume: None,
+                mic_volume: None,
+                system_volume: None,
             }],
             transitions: Vec::new(),
             zoom_segments: Vec::new(),

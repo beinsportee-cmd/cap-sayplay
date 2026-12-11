@@ -1583,6 +1583,20 @@ impl EditorWindow {
                                             cx.notify();
                                             this.pick_mp4(window, cx);
                                         })),
+                                )
+                                .child(
+                                    row(
+                                        "clips-import-sayplay",
+                                        tr::editor::clips::import_sayplay(),
+                                    )
+                                    .hover(move |style| style.bg(Hsla::from(theme.gray_3)))
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.clips.import_menu = None;
+                                            cx.notify();
+                                            this.pick_project_file(window, cx);
+                                        },
+                                    )),
                                 ),
                         ),
                 )
@@ -1691,6 +1705,22 @@ impl EditorWindow {
         .detach();
     }
 
+    fn pick_project_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.clips.importing {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(source) = crate::share_project::pick_project_file(cx).await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.import_recording_path(source, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// `importRecordingPath` (`:503-523`): stop playback, persist the live
     /// config (the `setProjectConfig` call -- the import merges into what is
     /// on disk), run the import off-thread, then reload the editor the way
@@ -1725,6 +1755,15 @@ impl EditorWindow {
         cx.notify();
 
         let target = self.project_path.clone();
+        let project_file = (source.is_file()
+            && crate::project_file::has_project_file_extension(&source))
+        .then(|| {
+            (
+                crate::recording::recordings_dir(),
+                crate::library::known_recordings_dirs(),
+            )
+        });
+        let unpacks = project_file.is_some();
         let in_flight = crate::import::InFlightImport::begin();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1733,7 +1772,17 @@ impl EditorWindow {
                     let target = target.clone();
                     async move {
                         let _in_flight = in_flight;
-                        append_cap_project_to_editor(&target, &source)
+                        match project_file {
+                            Some((recordings_dir, library_dirs)) => append_project_file_to_editor(
+                                &target,
+                                &source,
+                                &recordings_dir,
+                                &library_dirs,
+                                &crate::share_project::local_wallpaper,
+                            ),
+                            None => append_cap_project_to_editor(&target, &source)
+                                .map_err(ImportFailure::Clip),
+                        }
                     }
                 })
                 .await;
@@ -1741,6 +1790,9 @@ impl EditorWindow {
                 Ok(count) => {
                     tracing::info!(count, path = %target.display(), "clips imported");
                     cx.update(|cx| {
+                        if unpacks {
+                            crate::import::refresh_libraries(cx);
+                        }
                         if import_editor_is_open(editor, cx) {
                             editor
                                 .update(cx, |view, _, cx| view.schedule_import_reload(editor, cx))
@@ -1749,7 +1801,7 @@ impl EditorWindow {
                     });
                 }
                 Err(error) => {
-                    tracing::error!("failed to import clip: {error}");
+                    tracing::error!("failed to import clip: {error:?}");
                     this.update(cx, |this, cx| {
                         this.clips.importing = false;
                         cx.notify();
@@ -1757,7 +1809,13 @@ impl EditorWindow {
                     .ok();
                     // Outside the update: the modal spins AppKit's own run
                     // loop and may not hold a gpui borrow.
-                    show_import_error(&error);
+                    match error {
+                        ImportFailure::ProjectFile(message) => crate::platform::alert_dialog(
+                            tr::settings::recordings::open_project_error_title(),
+                            &message,
+                        ),
+                        ImportFailure::Clip(message) => show_import_error(&message),
+                    }
                 }
             }
         })
@@ -2112,6 +2170,8 @@ impl PreparedMp4Import {
             speed_audio_mode: None,
             hide_cursor: None,
             volume: None,
+            mic_volume: None,
+            system_volume: None,
         });
         add_clip_configs(&mut config, index, std::slice::from_ref(&self.segment));
         config.validate().map_err(|error| error.to_string())?;
@@ -2166,13 +2226,14 @@ impl PreparedMp4Import {
 }
 
 /// `getExistingRecordingPickerOptions` (`ED/existing-recording-picker.ts`):
-/// a `.cap` filter on macOS (bundles are packages there), a directory picker
-/// on Windows, both rooted at the recordings directory where the dialog
-/// supports one.
+/// a `.cap` filter on macOS (bundles are packages there, and a `.sayplay`
+/// file is accepted too), a directory picker on Windows (a `.cap` project is
+/// a folder there, which a file picker can't select), both rooted at the
+/// recordings directory where the dialog supports one.
 async fn pick_existing_recording_path(_cx: &mut gpui::AsyncWindowContext) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        crate::platform::open_image_panel(&["cap"])
+        crate::platform::open_image_panel(&["cap", crate::project_file::EXTENSION])
     }
     #[cfg(target_os = "linux")]
     {
@@ -2187,8 +2248,7 @@ async fn pick_existing_recording_path(_cx: &mut gpui::AsyncWindowContext) -> Opt
     {
         rfd::FileDialog::new()
             .set_directory(crate::recording::recordings_dir())
-            .add_filter(tr::editor::clips::cap_filter(), &["cap"])
-            .pick_file()
+            .pick_folder()
     }
 }
 
@@ -2596,6 +2656,8 @@ fn full_timeline_for_segments(
                 speed_audio_mode: None,
                 hide_cursor: None,
                 volume: None,
+                mic_volume: None,
+                system_volume: None,
             })
         })
         .collect()
@@ -3194,6 +3256,8 @@ fn full_timeline_for_source_segments(
                 speed_audio_mode: None,
                 hide_cursor: None,
                 volume: None,
+                mic_volume: None,
+                system_volume: None,
             })
         })
         .collect()
@@ -3284,6 +3348,8 @@ fn source_timeline_segments_for_import(
             speed_audio_mode: segment.speed_audio_mode,
             hide_cursor: segment.hide_cursor,
             volume: segment.volume,
+            mic_volume: segment.mic_volume,
+            system_volume: segment.system_volume,
         });
     }
 
@@ -3389,6 +3455,35 @@ fn copy_source_segment(
         keyboard: keyboard.map(|path| path.as_str().into()),
         display_notch: source_segment.display_notch,
     })
+}
+
+/// Why an import failed: a `.sayplay` file that can't be unpacked gets the
+/// dialog the Recordings page's "Open project" shows for it; anything else
+/// gets the import error.
+#[derive(Debug, PartialEq)]
+enum ImportFailure {
+    ProjectFile(String),
+    Clip(String),
+}
+
+/// Unpacks a `.sayplay` file the way opening it does -- reusing the copy an
+/// earlier open or import made -- and adds that project's clips. Blocking;
+/// the caller runs it on the background executor.
+fn append_project_file_to_editor(
+    target_project_path: &Path,
+    source: &Path,
+    recordings_dir: &Path,
+    library_dirs: &[PathBuf],
+    local_wallpaper: &dyn Fn(&str) -> Option<String>,
+) -> Result<usize, ImportFailure> {
+    let unpacked = crate::project_file::unpack_project_file(
+        source,
+        recordings_dir,
+        library_dirs,
+        local_wallpaper,
+    )
+    .map_err(|error| ImportFailure::ProjectFile(crate::share_project::open_error_message(error)))?;
+    append_cap_project_to_editor(target_project_path, &unpacked.path).map_err(ImportFailure::Clip)
 }
 
 /// `add_existing_recording_to_editor` +
@@ -3516,6 +3611,8 @@ pub(crate) fn append_cap_project_to_editor(
                 speed_audio_mode: source_segment.speed_audio_mode,
                 hide_cursor: source_segment.hide_cursor,
                 volume: source_segment.volume,
+                mic_volume: source_segment.mic_volume,
+                system_volume: source_segment.system_volume,
             });
         }
     }
@@ -3709,6 +3806,110 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    fn write_studio_project(project: &Path, pretty_name: &str) {
+        let segment_dir = project.join("content/segments/segment-0");
+        std::fs::create_dir_all(&segment_dir).unwrap();
+        std::fs::write(segment_dir.join("display.mp4"), MP4_WITHOUT_AUDIO).unwrap();
+        let recording_segment = MultipleSegment {
+            display: VideoMeta {
+                path: "content/segments/segment-0/display.mp4".into(),
+                fps: 30,
+                start_time: Some(0.0),
+                device_id: None,
+            },
+            camera: None,
+            mic: None,
+            system_audio: None,
+            cursor: None,
+            keyboard: None,
+            display_notch: None,
+        };
+        RecordingMeta {
+            project_path: project.to_path_buf(),
+            platform: Some(cap_project::Platform::default()),
+            pretty_name: pretty_name.to_string(),
+            sharing: None,
+            inner: RecordingMetaInner::Studio(Box::new(StudioRecordingMeta::MultipleSegments {
+                inner: MultipleSegments {
+                    segments: vec![recording_segment.clone()],
+                    cursors: Cursors::default(),
+                    status: Some(StudioRecordingStatus::Complete),
+                },
+            })),
+            upload: None,
+        }
+        .save_for_project()
+        .unwrap();
+        let mut config = ProjectConfiguration::default();
+        config.timeline = Some(timeline(vec![segment(0, 0.0, 0.5)]));
+        add_clip_configs(&mut config, 0, &[recording_segment]);
+        config.write(project).unwrap();
+    }
+
+    fn imported_clips(project: &Path) -> (usize, Vec<(u32, f64, f64)>) {
+        let meta = RecordingMeta::load_for_project(project).unwrap();
+        let RecordingMetaInner::Studio(studio) = &meta.inner else {
+            panic!("not a studio project");
+        };
+        let StudioRecordingMeta::MultipleSegments { inner } = studio.as_ref() else {
+            panic!("not a multi-segment project");
+        };
+        let timeline = ProjectConfiguration::load(project)
+            .unwrap()
+            .timeline
+            .unwrap()
+            .segments
+            .iter()
+            .map(|segment| (segment.recording_clip, segment.start, segment.end))
+            .collect();
+        (inner.segments.len(), timeline)
+    }
+
+    #[test]
+    fn a_sayplay_file_adds_the_clips_of_its_project_and_is_unpacked_once() {
+        let _imports = crate::import::IMPORT_TEST_LOCK.lock().unwrap();
+        ffmpeg::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("Lesson.cap");
+        write_studio_project(&shared, "Lesson");
+        let file = root.path().join("Lesson.sayplay");
+        crate::project_file::write_project_file(
+            &shared,
+            &file,
+            &crate::project_file::new_share_id(),
+            &|_| false,
+        )
+        .unwrap();
+        let library = root.path().join("library");
+        let library_dirs = [library.clone()];
+        let import_file = |target: &Path| {
+            append_project_file_to_editor(target, &file, &library, &library_dirs, &|_| None)
+        };
+
+        let from_folder = root.path().join("from-folder.cap");
+        write_studio_project(&from_folder, "Target");
+        assert_eq!(append_cap_project_to_editor(&from_folder, &shared), Ok(1));
+        let from_file = root.path().join("from-file.cap");
+        write_studio_project(&from_file, "Target");
+        assert_eq!(import_file(&from_file), Ok(1));
+        assert_eq!(imported_clips(&from_file), imported_clips(&from_folder));
+        assert_eq!(imported_clips(&from_file).0, 2);
+
+        let again = root.path().join("again.cap");
+        write_studio_project(&again, "Target");
+        assert_eq!(import_file(&again), Ok(1));
+        assert_eq!(std::fs::read_dir(&library).unwrap().count(), 1);
+
+        let broken = root.path().join("Broken.sayplay");
+        std::fs::write(&broken, b"not a project").unwrap();
+        assert_eq!(
+            append_project_file_to_editor(&again, &broken, &library, &library_dirs, &|_| None),
+            Err(ImportFailure::ProjectFile(
+                tr::settings::recordings::open_project_invalid().to_string()
+            ))
+        );
     }
 
     #[test]
@@ -3953,6 +4154,8 @@ mod tests {
             speed_audio_mode: None,
             hide_cursor: None,
             volume: None,
+            mic_volume: None,
+            system_volume: None,
         }
     }
 
